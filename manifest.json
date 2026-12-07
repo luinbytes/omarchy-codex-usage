@@ -4,7 +4,7 @@
   "name": "Codex & Claude Usage",
   "version": "1.3.0",
   "author": "lu",
-  "description": "Codex and Claude session and weekly usage",
+  "description": "Codex and Claude weekly usage",
   "kinds": [
     "bar-widget"
   ],
@@ -13,7 +13,7 @@
   },
   "barWidget": {
     "displayName": "Codex & Claude Usage",
-    "description": "Codex and Claude session and weekly usage",
+    "description": "Codex and Claude weekly usage",
     "category": "System",
     "allowMultiple": false
   }

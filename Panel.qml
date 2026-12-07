@@ -29,7 +29,14 @@ BarWidget {
     id: usageProcess
     command: ["python3", root.scriptPath, "--quickshell"]
     stderr: StdioCollector {
-      onStreamFinished: if (text.trim()) console.warn("AI usage:", text.trim())
+      // Forward only the helper's fixed-format lines (provider, error type, HTTP status).
+      onStreamFinished: {
+        var lines = String(text || "").split("\n").filter(function(line) {
+          return /^codex-quickshell-usage: [a-z ]+ failed: \w+( HTTP \d{3})?(; using cached usage)?$/.test(line)
+        })
+        if (lines.length) console.warn("AI usage:", lines.join("; "))
+        else if (String(text || "").trim()) console.warn("AI usage: helper failed")
+      }
     }
     stdout: StdioCollector {
       waitForEnd: true
@@ -354,7 +361,7 @@ BarWidget {
       PaceGraph { usageState: root.claude }
 
       Text {
-        text: root.claude.available ? "↻  7D  " + root.claude.reset : "Run claude to refresh login, then right-click to retry"
+        text: root.claude.available ? "↻  7D  " + root.claude.reset : (root.claude.reason || "Claude usage unavailable; right-click to retry")
         color: Qt.darker(root.bar.foreground, 1.35)
         font.family: root.bar.fontFamily
         font.pixelSize: Style.font.caption

@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Codex and Claude usage for the Omarchy Shell widget."""
 
-import fcntl
+import hashlib
 import json
 import math
 import os
 import queue
 import shutil
 import subprocess
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 import sys
@@ -20,9 +21,11 @@ from pathlib import Path
 APP_NAME = "codex-quickshell-usage"
 CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 CLAUDE_STALE_SECONDS = 3600
-CLAUDE_TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
-CLAUDE_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
-CLAUDE_REFRESH_SKEW_SECONDS = 60
+CLAUDE_LOGIN_REASON = "Claude login expired; open Claude Code to refresh"
+CLAUDE_SIGNIN_REASON = "Claude is not signed in; open Claude Code to sign in"
+CLAUDE_RETRY_REASON = "Claude usage unavailable; right-click to retry"
+# Only these statuses reach the log; nothing server-supplied is ever printed.
+LOGGED_HTTP_STATUSES = (301, 302, 303, 307, 308, 400, 401, 403, 404, 408, 429, 500, 502, 503, 504)
 
 
 def env_int(name, default, minimum=0, maximum=10_000):
@@ -192,82 +195,31 @@ def request_rate_limits(timeout=None):
             process.kill()
 
 
-def read_claude_oauth(path):
-    try:
-        oauth = json.loads(path.read_text()).get("claudeAiOauth")
-    except json.JSONDecodeError as error:
-        raise RuntimeError("Claude credentials file is not valid JSON") from error
-    return oauth if isinstance(oauth, dict) else {}
+class ClaudeAuthError(RuntimeError):
+    """Claude credentials are missing or expired. The message is a fixed,
+    user-facing reason; it never contains credential data."""
 
 
-def claude_token_valid(oauth, now):
-    token = oauth.get("accessToken")
-    if not isinstance(token, str) or not token.strip():
-        raise RuntimeError("Claude is not signed in")
-    expires = epoch_seconds(oauth.get("expiresAt"))
-    return expires is None or expires - CLAUDE_REFRESH_SKEW_SECONDS > now
-
-
-def refresh_claude_oauth(path, oauth):
-    """Claude Code only renews its ~8h access token while it is running, so an
-    idle machine leaves the widget with an expired one. Renew it the same way
-    the CLI does and write the rotated pair back, under a lock so concurrent
-    widget runs do not burn the single-use refresh token twice."""
-    refresh = oauth.get("refreshToken")
-    if not isinstance(refresh, str) or not refresh:
-        raise RuntimeError("Claude token expired and has no refresh token; run claude")
-    with open(path.with_name(".credentials.lock"), "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        current = read_claude_oauth(path)
-        if claude_token_valid(current, time.time()):
-            return current
-        request = urllib.request.Request(
-            CLAUDE_TOKEN_URL,
-            data=json.dumps(
-                {
-                    "grant_type": "refresh_token",
-                    "refresh_token": current.get("refreshToken", refresh),
-                    "client_id": CLAUDE_CLIENT_ID,
-                }
-            ).encode(),
-            headers={"Content-Type": "application/json", "User-Agent": APP_NAME},
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=12) as response:
-                grant = json.loads(response.read().decode())
-        except urllib.error.HTTPError as error:
-            raise RuntimeError(
-                f"Claude token expired; refresh rejected (HTTP {error.code}); run claude to sign in"
-            ) from None
-        except urllib.error.URLError as error:
-            raise RuntimeError("Claude token expired; refresh did not respond") from error
-        access = grant.get("access_token") if isinstance(grant, dict) else None
-        expires_in = number(grant.get("expires_in")) if isinstance(grant, dict) else None
-        if not isinstance(access, str) or not access or expires_in is None:
-            raise RuntimeError("Claude token refresh response was malformed")
-        updated = {
-            **current,
-            "accessToken": access,
-            "refreshToken": grant.get("refresh_token") or current.get("refreshToken"),
-            "expiresAt": rounded((time.time() + expires_in) * 1000),
-        }
-        document = json.loads(path.read_text())
-        document["claudeAiOauth"] = updated
-        temporary = path.with_suffix(".tmp")
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as handle:
-            json.dump(document, handle)
-        os.replace(temporary, path)
-        return updated
-
-
-def claude_access_token(now=None):
+def claude_credentials(now=None):
+    """Read Claude Code's OAuth token without ever writing the credentials
+    file; Claude Code owns token renewal. Returns the token and a hash that
+    identifies the account for the usage cache."""
     now = time.time() if now is None else now
     path = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude")) / ".credentials.json"
-    oauth = read_claude_oauth(path)
-    if not claude_token_valid(oauth, now):
-        oauth = refresh_claude_oauth(path, oauth)
-    return oauth["accessToken"].strip()
+    try:
+        document = json.loads(path.read_text())
+    except (OSError, ValueError):
+        raise ClaudeAuthError(CLAUDE_SIGNIN_REASON) from None
+    oauth = document.get("claudeAiOauth") if isinstance(document, dict) else None
+    token = oauth.get("accessToken") if isinstance(oauth, dict) else None
+    if not isinstance(token, str) or not token.strip():
+        raise ClaudeAuthError(CLAUDE_SIGNIN_REASON)
+    expires = epoch_seconds(oauth.get("expiresAt"))
+    if expires is not None and expires <= now:
+        raise ClaudeAuthError(CLAUDE_LOGIN_REASON)
+    account = oauth.get("accountUuid")
+    identity = f"{account}:{oauth.get('organizationUuid')}" if isinstance(account, str) and account else token
+    return token.strip(), hashlib.sha256(f"{APP_NAME}:{identity}".encode()).hexdigest()
 
 
 class ClaudeHTTPError(RuntimeError):
@@ -280,19 +232,29 @@ class ClaudeHTTPError(RuntimeError):
         self.retry_after = retry_after
 
 
-def request_claude_usage(timeout=None):
+class RejectRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect with the Authorization header attached."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "redirect rejected", headers, fp)
+
+
+CLAUDE_OPENER = urllib.request.build_opener(RejectRedirect)
+
+
+def request_claude_usage(token, timeout=None):
     timeout = timeout or env_int("CLAUDE_USAGE_TIMEOUT", 12, 1, 60)
     request = urllib.request.Request(
         CLAUDE_USAGE_URL,
         headers={
-            "Authorization": f"Bearer {claude_access_token()}",
+            "Authorization": f"Bearer {token}",
             "anthropic-beta": "oauth-2025-04-20",
             "Accept": "application/json",
             "User-Agent": APP_NAME,
         },
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with CLAUDE_OPENER.open(request, timeout=timeout) as response:
             payload = json.loads(response.read().decode())
     except urllib.error.HTTPError as error:
         retry_after = number(error.headers.get("Retry-After") if error.headers else None)
@@ -319,20 +281,43 @@ def read_claude_cache():
 
 def write_claude_cache(cache):
     path = claude_cache_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(cache))
-    os.replace(temporary, path)
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".claude.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w") as handle:
+                json.dump(cache, handle)
+            os.replace(temporary, path)
+        except OSError:
+            Path(temporary).unlink(missing_ok=True)
+            raise
+    except OSError as error:
+        log_failure("claude cache write", error)
+
+
+def clear_claude_cache():
+    try:
+        claude_cache_path().unlink(missing_ok=True)
+    except OSError as error:
+        log_failure("claude cache clear", error)
 
 
 def cached_claude_usage(now=None):
     """The usage endpoint rate-limits hard (Retry-After of minutes), so every
     hover cannot hit it. Serve the last good payload for CLAUDE_USAGE_INTERVAL
     seconds, honour Retry-After on 429, and fall back to a cached payload up to
-    an hour old while the endpoint is refusing requests."""
+    an hour old while the endpoint is refusing requests. The cache belongs to
+    one account and is dropped when credentials are missing or rejected."""
     now = time.time() if now is None else now
     interval = env_int("CLAUDE_USAGE_INTERVAL", 300, 30, 3600)
+    try:
+        token, account = claude_credentials(now)
+    except ClaudeAuthError:
+        clear_claude_cache()
+        raise
     cache = read_claude_cache()
+    if cache.get("account") != account:
+        cache = {"account": account}
     payload = cache.get("payload") if isinstance(cache.get("payload"), dict) else None
     fetched = number(cache.get("fetched_at"), 0)
     stale_ok = payload is not None and now - fetched < CLAUDE_STALE_SECONDS
@@ -343,18 +328,25 @@ def cached_claude_usage(now=None):
             return payload
         raise RuntimeError("Claude usage rate limited; waiting for Retry-After")
     try:
-        fresh = request_claude_usage()
+        fresh = request_claude_usage(token)
     except ClaudeHTTPError as error:
+        if error.code in (401, 403):
+            clear_claude_cache()
+            raise
         if error.code == 429:
             delay = error.retry_after if error.retry_after else interval
             cache["blocked_until"] = now + max(30, min(3600, delay))
             write_claude_cache(cache)
         if stale_ok:
-            print(f"{APP_NAME}: claude refresh failed: {error}; using cached usage", file=sys.stderr)
+            log_failure("claude refresh", error, "; using cached usage")
             return payload
         raise
     write_claude_cache(
-        {"fetched_at": now, "payload": {key: fresh.get(key) for key in ("seven_day",)}}
+        {
+            "account": account,
+            "fetched_at": now,
+            "payload": {key: fresh.get(key) for key in ("seven_day",)},
+        }
     )
     return fresh
 
@@ -517,12 +509,13 @@ def burn_segments(used, elapsed, periods=7):
 
 
 def self_test():
-    import tempfile
     from unittest.mock import patch
 
     with tempfile.TemporaryDirectory() as directory, patch.dict(
-        os.environ, {"XDG_CACHE_HOME": directory}
+        os.environ,
+        {"XDG_CACHE_HOME": directory, "CLAUDE_CONFIG_DIR": str(Path(directory) / "claude")},
     ):
+        os.mkdir(os.environ["CLAUDE_CONFIG_DIR"])
         run_self_test()
 
 
@@ -559,7 +552,7 @@ def run_self_test():
     assert segments[4][2] is None
     assert rounded(0.5) == 1 and rounded(-0.5) == -1
     from contextlib import redirect_stderr
-    from io import StringIO
+    from io import BytesIO, StringIO
     from unittest.mock import patch
 
     claude_payload = {
@@ -582,51 +575,166 @@ def run_self_test():
     assert windows_from_claude({"five_hour": None, "seven_day": {"utilization": None}}) == []
     assert not quickshell_output(windows_from_claude({"error": "x"}))["available"]
     assert iso_epoch("garbage") is None and iso_epoch(None) is None
-    import tempfile
-    with tempfile.TemporaryDirectory() as directory, patch.dict(
-        os.environ, {"CLAUDE_CONFIG_DIR": directory}
-    ):
-        credentials = Path(directory) / ".credentials.json"
-        credentials.write_text(json.dumps({"claudeAiOauth": {"accessToken": "t", "expiresAt": 2_000_000_000_000}}))
-        assert claude_access_token(now=1_999_999_000) == "t"
-        for now in (2_000_000_000, 3_000_000_000):
-            try:
-                claude_access_token(now=now)
-                raise AssertionError("expired token accepted")
-            except RuntimeError as error:
-                assert "expired" in str(error) and "t" not in str(error).split()
-        credentials.write_text("{}")
+    credentials = Path(os.environ["CLAUDE_CONFIG_DIR"]) / ".credentials.json"
+
+    def write_credentials(document):
+        credentials.write_text(document if isinstance(document, str) else json.dumps(document))
+
+    def claude_dir_state():
+        return {path.name: path.stat().st_mtime_ns for path in credentials.parent.iterdir()}
+
+    write_credentials({"claudeAiOauth": {"accessToken": "t", "expiresAt": 2_000_000_000_000}})
+    token, account = claude_credentials(now=1_999_999_000)
+    assert token == "t" and len(account) == 64
+    for now in (2_000_000_000, 3_000_000_000):
         try:
-            claude_access_token()
+            claude_credentials(now=now)
+            raise AssertionError("expired token accepted")
+        except ClaudeAuthError as error:
+            assert str(error) == CLAUDE_LOGIN_REASON
+    for document in ("{}", "[]", "null", "not json", {"claudeAiOauth": []}, {"claudeAiOauth": {"accessToken": 5}}):
+        write_credentials(document)
+        try:
+            claude_credentials()
             raise AssertionError("missing token accepted")
-        except RuntimeError:
+        except ClaudeAuthError as error:
+            assert str(error) == CLAUDE_SIGNIN_REASON
+        with redirect_stderr(StringIO()), patch(__name__ + ".request_rate_limits", return_value=payload):
+            output = fetch_usage()
+        assert output["remaining"] == 85
+        assert output["claude"] == {"available": False, "remaining": None, "reason": CLAUDE_SIGNIN_REASON}
+    oauth = {"accessToken": "a", "accountUuid": "u", "organizationUuid": "o"}
+    write_credentials({"claudeAiOauth": oauth})
+    first = claude_credentials()[1]
+    write_credentials({"claudeAiOauth": {**oauth, "accessToken": "b"}})
+    assert claude_credentials()[1] == first
+    write_credentials({"claudeAiOauth": {**oauth, "accountUuid": "v"}})
+    assert claude_credentials()[1] != first
+
+    # The helper must never write to the Claude config directory or renew tokens.
+    write_credentials({"claudeAiOauth": {"accessToken": "t", "refreshToken": "r", "expiresAt": 1000}})
+    before = claude_dir_state()
+    with redirect_stderr(StringIO()), patch.object(
+        CLAUDE_OPENER, "open", side_effect=AssertionError("network used for expired token")
+    ):
+        assert fetch_provider("claude")["reason"] == CLAUDE_LOGIN_REASON
+    assert claude_dir_state() == before
+    write_credentials({"claudeAiOauth": {"accessToken": "t", "refreshToken": "r"}})
+    before = claude_dir_state()
+    with patch.object(CLAUDE_OPENER, "open", return_value=BytesIO(json.dumps(claude_payload).encode())):
+        assert fetch_provider("claude")["remaining"] is not None
+    assert claude_dir_state() == before and set(before) == {".credentials.json"}
+    clear_claude_cache()
+
+    import http.server
+
+    hits = []
+
+    class Redirector(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits.append(self.path)
+            self.send_response(302)
+            self.send_header("Location", "/elsewhere")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
             pass
-    for code in (401, 429):
-        error = urllib.error.HTTPError(CLAUDE_USAGE_URL, code, "x", {}, None)
-        with patch(__name__ + ".claude_access_token", return_value="secret-token"), patch(
-            "urllib.request.urlopen", side_effect=error
-        ):
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Redirector)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with patch(__name__ + ".CLAUDE_USAGE_URL", f"http://127.0.0.1:{server.server_port}/usage"):
             try:
-                request_claude_usage()
+                request_claude_usage("secret-token")
+                raise AssertionError("redirect followed")
+            except ClaudeHTTPError as error:
+                assert error.code == 302
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert hits == ["/usage"]
+
+    for code, reason in ((401, CLAUDE_LOGIN_REASON), (403, CLAUDE_LOGIN_REASON), (429, CLAUDE_RETRY_REASON)):
+        error = urllib.error.HTTPError(CLAUDE_USAGE_URL, code, "secret-message", {}, None)
+        with patch.object(CLAUDE_OPENER, "open", side_effect=error):
+            try:
+                request_claude_usage("secret-token")
                 raise AssertionError("http error swallowed")
-            except RuntimeError as failure:
-                assert str(code) in str(failure) and "secret-token" not in str(failure)
+            except ClaudeHTTPError as failure:
+                assert failure.code == code and "secret-token" not in str(failure)
         stderr = StringIO()
         with tempfile.TemporaryDirectory() as directory, patch.dict(
             os.environ, {"XDG_CACHE_HOME": directory}
         ), redirect_stderr(stderr), patch(
-            __name__ + ".claude_access_token", return_value="secret-token"
-        ), patch("urllib.request.urlopen", side_effect=error):
-            assert fetch_provider("claude") == {"available": False, "remaining": None}
+            __name__ + ".claude_credentials", return_value=("secret-token", "account")
+        ), patch.object(CLAUDE_OPENER, "open", side_effect=error):
+            assert fetch_provider("claude") == {"available": False, "remaining": None, "reason": reason}
             assert "secret-token" not in claude_cache_path().read_text() if claude_cache_path().exists() else True
-        assert "secret-token" not in stderr.getvalue()
+        assert stderr.getvalue() == f"{APP_NAME}: claude refresh failed: ClaudeHTTPError HTTP {code}\n"
+    stderr = StringIO()
+    with redirect_stderr(stderr), patch(
+        __name__ + ".request_rate_limits", side_effect=RuntimeError("server said secret-token")
+    ):
+        assert not fetch_provider("codex")["available"]
+    assert stderr.getvalue() == f"{APP_NAME}: codex refresh failed: RuntimeError\n"
+
     with tempfile.TemporaryDirectory() as directory, patch.dict(
         os.environ, {"XDG_CACHE_HOME": directory, "CLAUDE_USAGE_INTERVAL": "300"}
     ), redirect_stderr(StringIO()):
         calls = []
-        def fake_request(timeout=None):
+
+        def fake_request(token, timeout=None):
+            calls.append(token)
+            return claude_payload
+
+        def as_account(name):
+            return patch(__name__ + ".claude_credentials", return_value=(f"secret-{name}", f"account-{name}"))
+
+        with as_account("a"), patch(__name__ + ".request_claude_usage", side_effect=fake_request):
+            assert cached_claude_usage(now=1000) == claude_payload
+            cached_claude_usage(now=1200)
+            assert calls == ["secret-a"]
+            assert claude_cache_path().stat().st_mode & 0o777 == 0o600
+            assert "secret-a" not in claude_cache_path().read_text()
+            assert [path.name for path in claude_cache_path().parent.iterdir()] == ["claude.json"]
+        with as_account("b"), patch(__name__ + ".request_claude_usage", side_effect=fake_request):
+            cached_claude_usage(now=1250)
+            assert calls == ["secret-a", "secret-b"] and read_claude_cache()["account"] == "account-b"
+        for failure in (ClaudeHTTPError(401), ClaudeHTTPError(403)):
+            with as_account("b"), patch(__name__ + ".request_claude_usage", side_effect=failure):
+                try:
+                    cached_claude_usage(now=1600)
+                    raise AssertionError("rejected credentials served cached usage")
+                except ClaudeHTTPError:
+                    assert not claude_cache_path().exists()
+            with as_account("b"), patch(__name__ + ".request_claude_usage", side_effect=fake_request):
+                cached_claude_usage(now=1250)
+        with patch(
+            __name__ + ".claude_credentials", side_effect=ClaudeAuthError(CLAUDE_SIGNIN_REASON)
+        ):
+            try:
+                cached_claude_usage(now=1300)
+                raise AssertionError("missing credentials served cached usage")
+            except ClaudeAuthError:
+                assert not claude_cache_path().exists()
+        with as_account("a"), patch(
+            __name__ + ".request_claude_usage", side_effect=fake_request
+        ), patch("tempfile.mkstemp", side_effect=PermissionError):
+            assert cached_claude_usage(now=1300) == claude_payload
+            assert not claude_cache_path().exists()
+
+    with tempfile.TemporaryDirectory() as directory, patch.dict(
+        os.environ, {"XDG_CACHE_HOME": directory, "CLAUDE_USAGE_INTERVAL": "300"}
+    ), redirect_stderr(StringIO()), patch(
+        __name__ + ".claude_credentials", return_value=("t", "account")
+    ):
+        calls = []
+
+        def fake_request(token, timeout=None):
             calls.append(1)
             return claude_payload
+
         with patch(__name__ + ".request_claude_usage", side_effect=fake_request):
             assert cached_claude_usage(now=1000) == claude_payload
             cached_claude_usage(now=1200)
@@ -647,7 +755,7 @@ def run_self_test():
         __name__ + ".cached_claude_usage", return_value=claude_payload
     ):
         output = fetch_usage()
-        assert output["remaining"] == 85 and "grok" not in output
+        assert output["remaining"] == 85
         assert output["claude"]["remaining"] == 85 and output["claude"]["session_used"] is None
     with redirect_stderr(StringIO()), patch(
         __name__ + ".request_rate_limits", side_effect=TimeoutError("unavailable")
@@ -656,12 +764,23 @@ def run_self_test():
         assert not output["available"]
         assert output["claude"]["available"]
     with redirect_stderr(StringIO()), patch(
+        __name__ + ".request_rate_limits", side_effect=Exception("unexpected")
+    ), patch(__name__ + ".cached_claude_usage", side_effect=Exception("unexpected")):
+        output = fetch_usage()
+        assert not output["available"] and output["claude"]["reason"] == CLAUDE_RETRY_REASON
+    with redirect_stderr(StringIO()), patch(
         __name__ + ".request_rate_limits", return_value=payload
     ), patch(__name__ + ".cached_claude_usage", side_effect=ClaudeHTTPError(429)):
         output = fetch_usage()
         assert output["remaining"] == 85
-        assert not output["claude"]["available"]
+        assert not output["claude"]["available"] and output["claude"]["reason"] == CLAUDE_RETRY_REASON
     print(f"{APP_NAME} self-test: ok")
+
+
+def log_failure(what, error, note=""):
+    code = getattr(error, "code", None)
+    status = f" HTTP {code}" if type(code) is int and code in LOGGED_HTTP_STATUSES else ""
+    print(f"{APP_NAME}: {what} failed: {type(error).__name__}{status}{note}", file=sys.stderr)
 
 
 def fetch_provider(provider):
@@ -671,9 +790,16 @@ def fetch_provider(provider):
         else:
             windows = windows_from_claude(cached_claude_usage())
         return quickshell_output(windows)
-    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
-        print(f"{APP_NAME}: {provider} refresh failed: {error}", file=sys.stderr)
-        return quickshell_output([])
+    except Exception as error:  # one provider failing must never blank the other
+        log_failure(f"{provider} refresh", error)
+        output = quickshell_output([])
+        if provider == "claude":
+            output["reason"] = CLAUDE_RETRY_REASON
+            if isinstance(error, ClaudeAuthError):
+                output["reason"] = str(error)
+            elif isinstance(error, ClaudeHTTPError) and error.code in (401, 403):
+                output["reason"] = CLAUDE_LOGIN_REASON
+        return output
 
 
 def fetch_usage():
