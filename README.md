@@ -21,11 +21,20 @@ The plugin ID is `lu.codex-usage`. Its entry point is `Panel.qml`; `usage.py` fe
 
 ## Migrate from `community.codex-usage`
 
-Earlier versions used the plugin ID `community.codex-usage`. After installing this version, open `~/.config/omarchy/shell.json` and replace `community.codex-usage` with `lu.codex-usage` in the bar layout. Then remove the old plugin folder, `~/.config/omarchy/plugins/community.codex-usage/`, and restart the shell:
+Earlier versions used the plugin ID `community.codex-usage`. Installing with `--enable` would add `lu.codex-usage` to the bar next to the old entry, so migrate without it:
 
-```sh
-omarchy restart shell
-```
+1. Install without enabling. If prompted to enable the plugin, decline.
+
+   ```sh
+   omarchy plugin add https://github.com/luinbytes/omarchy-codex-usage.git
+   ```
+
+2. Open `~/.config/omarchy/shell.json` and replace `community.codex-usage` with `lu.codex-usage` in the bar layout.
+3. Remove the old plugin folder, `~/.config/omarchy/plugins/community.codex-usage/`, and restart the shell:
+
+   ```sh
+   omarchy restart shell
+   ```
 
 ## Install from a downloaded folder
 
@@ -51,7 +60,7 @@ The widget requires the current Omarchy Shell APIs (`qs.Ui` and `qs.Commons`). O
 - Left-click to open Codex in the browser.
 - Usage refreshes every three minutes; Claude requests are cached for five minutes by default.
 
-`--` beside an app icon means its usage is unavailable. The other provider continues to work. When Claude is unavailable, the card says why: an expired or missing login asks you to open Claude Code; rate limits and network errors ask you to retry.
+`--` beside an app icon means its usage is unavailable. The other provider continues to work. When Claude is unavailable, the card says why: an expired or missing login asks you to open Claude Code; rate limits and network errors ask you to retry. The card shows weekly limits only, so an account that reports no weekly window, such as a Codex account with only a five-hour limit, shows as unavailable with that reason.
 
 ## Configuration
 
@@ -74,13 +83,13 @@ python3 usage.py --quickshell
 omarchy plugin validate .
 ```
 
-The helper prints one JSON object with Codex fields at the top level and Claude fields under `claude`. Each provider includes `available` and `remaining`; available usage also includes reset, pace, and chart fields. Unavailable Claude usage includes a fixed `reason` string.
+The helper prints one JSON object with Codex fields at the top level and Claude fields under `claude`. Each provider includes `available` and `remaining`; available usage also includes reset, pace, and chart fields. Unavailable Claude usage always includes a fixed `reason` string; unavailable Codex usage includes one when the account reports no weekly limit.
 
 ## Privacy
 
 Codex usage comes from the local app server through `account/rateLimits/read`. Claude usage reads the OAuth access token from `$CLAUDE_CONFIG_DIR/.credentials.json`, or `~/.claude/.credentials.json` by default. The helper only reads this file. It never writes to the Claude config directory and never renews tokens; Claude Code renews its own login while it runs. When the token has expired, Claude shows as unavailable until you open Claude Code.
 
-The token is sent only to `api.anthropic.com`, and redirects are refused so it is never forwarded elsewhere. The Claude usage cache in `$XDG_CACHE_HOME/lu.codex-usage/` is readable only by you, stores a hash that ties it to the signed-in account (never the token), and is discarded when the account changes, the token is rejected, or credentials are missing. Error logs contain only the provider, the error type, and the HTTP status. Credentials are never included in the output.
+The token is sent only to `api.anthropic.com`, and redirects are refused so it is never forwarded elsewhere. The Claude usage cache in `$XDG_CACHE_HOME/lu.codex-usage/` is readable only by you, stores a hash that ties it to the signed-in account (never the token), and is deleted when the account changes (even if the new account's request then fails), the token is rejected, or credentials are missing. Error logs contain only the provider, the error type, and the HTTP status; the widget rebuilds each log line from a fixed list of those values. Credentials are never included in the output.
 
 ## Attribution
 

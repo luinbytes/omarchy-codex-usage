@@ -20,6 +20,34 @@ BarWidget {
   }
   function scheduleClose() { closeTimer.restart() }
 
+  // log-filter:begin
+  // Rebuild helper stderr from allowlisted constants only; nothing from the
+  // original line is forwarded. The lists mirror usage.py.
+  function helperWarning(text) {
+    var actions = ["codex refresh", "claude refresh", "claude cache write", "claude cache clear", "helper"]
+    var types = ["AttributeError", "BrokenPipeError", "ClaudeAuthError", "ClaudeHTTPError",
+      "ConnectionError", "EOFError", "Error", "FileNotFoundError", "JSONDecodeError",
+      "KeyError", "OSError", "PermissionError", "RuntimeError", "TimeoutError",
+      "TypeError", "UnicodeDecodeError", "ValueError"]
+    var statuses = [301, 302, 303, 307, 308, 400, 401, 403, 404, 408, 429, 500, 502, 503, 504]
+    var cachedNote = "; using cached usage"
+    var parts = []
+    var lines = String(text || "").split("\n")
+    for (var i = 0; i < lines.length; i++) {
+      if (lines[i] === "") continue
+      var match = /^codex-quickshell-usage: ([a-z ]{1,32}) failed: ([A-Za-z]{1,32})(?: HTTP ([0-9]{3}))?(; using cached usage)?$/.exec(lines[i])
+      var action = match ? actions.indexOf(match[1]) : -1
+      var type = match ? types.indexOf(match[2]) : -1
+      var status = match && match[3] ? statuses.indexOf(Number(match[3])) : -1
+      if (action < 0 || type < 0 || (match[3] && status < 0)) return "AI usage: helper failed"
+      parts.push(actions[action] + " failed: " + types[type]
+        + (status < 0 ? "" : " HTTP " + statuses[status])
+        + (match[4] ? cachedNote : ""))
+    }
+    return parts.length ? "AI usage: " + parts.join("; ") : ""
+  }
+  // log-filter:end
+
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
@@ -29,13 +57,9 @@ BarWidget {
     id: usageProcess
     command: ["python3", root.scriptPath, "--quickshell"]
     stderr: StdioCollector {
-      // Forward only the helper's fixed-format lines (provider, error type, HTTP status).
       onStreamFinished: {
-        var lines = String(text || "").split("\n").filter(function(line) {
-          return /^codex-quickshell-usage: [a-z ]+ failed: \w+( HTTP \d{3})?(; using cached usage)?$/.test(line)
-        })
-        if (lines.length) console.warn("AI usage:", lines.join("; "))
-        else if (String(text || "").trim()) console.warn("AI usage: helper failed")
+        var warning = root.helperWarning(text)
+        if (warning) console.warn(warning)
       }
     }
     stdout: StdioCollector {
@@ -319,7 +343,7 @@ BarWidget {
       PaceGraph { usageState: root.usage }
 
       Text {
-        text: root.usage.available ? "↻  7D  " + root.usage.reset : "Right-click to retry"
+        text: root.usage.available ? "↻  7D  " + root.usage.reset : (root.usage.reason || "Right-click to retry")
         color: Qt.darker(root.bar.foreground, 1.35)
         font.family: root.bar.fontFamily
         font.pixelSize: Style.font.caption

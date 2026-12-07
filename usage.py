@@ -24,8 +24,16 @@ CLAUDE_STALE_SECONDS = 3600
 CLAUDE_LOGIN_REASON = "Claude login expired; open Claude Code to refresh"
 CLAUDE_SIGNIN_REASON = "Claude is not signed in; open Claude Code to sign in"
 CLAUDE_RETRY_REASON = "Claude usage unavailable; right-click to retry"
+NO_WEEKLY_REASON = "No weekly limit reported for this account"
 # Only these statuses reach the log; nothing server-supplied is ever printed.
 LOGGED_HTTP_STATUSES = (301, 302, 303, 307, 308, 400, 401, 403, 404, 408, 429, 500, 502, 503, 504)
+# Exception names outside this set are logged as "Error". Panel.qml keeps the same lists.
+LOGGED_ERROR_TYPES = (
+    "AttributeError", "BrokenPipeError", "ClaudeAuthError", "ClaudeHTTPError",
+    "ConnectionError", "EOFError", "Error", "FileNotFoundError", "JSONDecodeError",
+    "KeyError", "OSError", "PermissionError", "RuntimeError", "TimeoutError",
+    "TypeError", "UnicodeDecodeError", "ValueError",
+)
 
 
 def env_int(name, default, minimum=0, maximum=10_000):
@@ -147,10 +155,17 @@ def request_rate_limits(timeout=None):
         bufsize=1,
     )
     messages = queue.Queue()
-    threading.Thread(
-        target=lambda: [messages.put(json.loads(line)) for line in process.stdout],
-        daemon=True,
-    ).start()
+
+    def read():
+        # Hand every failure to the waiting caller; a thread traceback would reach stderr.
+        try:
+            for line in process.stdout:
+                messages.put(json.loads(line))
+        except Exception as error:
+            messages.put(error)
+        messages.put(EOFError("Codex app-server closed its output"))
+
+    threading.Thread(target=read, daemon=True).start()
 
     def send(message):
         process.stdin.write(json.dumps(message) + "\n")
@@ -164,14 +179,14 @@ def request_rate_limits(timeout=None):
                 raise TimeoutError("Codex app-server did not respond")
             try:
                 message = messages.get(timeout=remaining)
-            except queue.Empty as error:
-                raise TimeoutError("Codex app-server did not respond") from error
-            if message.get("id") != request_id:
+            except queue.Empty:
+                raise TimeoutError("Codex app-server did not respond") from None
+            if isinstance(message, BaseException):
+                raise message
+            if not isinstance(message, dict) or message.get("id") != request_id:
                 continue
-            if "error" in message:
-                raise RuntimeError(
-                    message["error"].get("message", "Codex app-server error")
-                )
+            if "error" in message or not isinstance(message.get("result"), dict):
+                raise RuntimeError("Codex app-server error")
             return message["result"]
 
     try:
@@ -193,6 +208,11 @@ def request_rate_limits(timeout=None):
             process.wait(timeout=2)
         except subprocess.TimeoutExpired:
             process.kill()
+            process.wait()
+        try:
+            process.stdin.close()  # flushing to an exited child raises BrokenPipeError
+        except (OSError, ValueError):
+            pass
 
 
 class ClaudeAuthError(RuntimeError):
@@ -317,6 +337,8 @@ def cached_claude_usage(now=None):
         raise
     cache = read_claude_cache()
     if cache.get("account") != account:
+        if cache:
+            clear_claude_cache()  # never leave another account's usage on disk
         cache = {"account": account}
     payload = cache.get("payload") if isinstance(cache.get("payload"), dict) else None
     fetched = number(cache.get("fetched_at"), 0)
@@ -391,8 +413,10 @@ def epoch_seconds(value):
 def normalize_windows(result):
     by_id = result.get("rateLimitsByLimitId") or {}
     snapshot = by_id.get("codex") if isinstance(by_id, dict) else None
-    if not snapshot or not any(snapshot.get(key) for key in ("primary", "secondary")):
-        snapshot = result.get("rateLimits") or {}
+    if not isinstance(snapshot, dict) or not any(snapshot.get(key) for key in ("primary", "secondary")):
+        snapshot = result.get("rateLimits")
+    if not isinstance(snapshot, dict):
+        return []
 
     windows = []
     for key in ("primary", "secondary"):
@@ -424,13 +448,11 @@ def select_windows(windows):
     if not valid:
         return None, None
     session = next((window for window in valid if window_label(window) == "5h"), None)
+    # The card is labelled weekly/7D; any other window is not shown in its place.
     weekly = next(
         (window for window in valid if window_label(window) == "weekly"), None
     )
-    weekly = weekly or max(
-        valid, key=lambda window: number(window.get("limit_window_seconds"), 0)
-    )
-    return (None if session is weekly else session), weekly
+    return session, weekly
 
 
 def session_reset_text(reset, now):
@@ -774,13 +796,153 @@ def run_self_test():
         output = fetch_usage()
         assert output["remaining"] == 85
         assert not output["claude"]["available"] and output["claude"]["reason"] == CLAUDE_RETRY_REASON
+
+    # A Codex account with only a five-hour window has no weekly figure to show.
+    five_hour_only = {"rateLimits": {"primary": payload["rateLimitsByLimitId"]["codex"]["primary"]}}
+    assert select_windows(normalize_windows(five_hour_only))[1] is None
+    with patch(__name__ + ".request_rate_limits", return_value=five_hour_only):
+        assert fetch_provider("codex") == {"available": False, "remaining": None, "reason": NO_WEEKLY_REASON}
+    month = [{"used_percent": 10, "limit_window_seconds": 30 * 86400}]
+    assert not quickshell_output(month)["available"]
+    # Claude answering 200 without a weekly window still says why.
+    for body in ({"seven_day": None}, {}, {"seven_day": {"utilization": None}}):
+        with patch(__name__ + ".cached_claude_usage", return_value=body):
+            assert fetch_provider("claude") == {"available": False, "remaining": None, "reason": NO_WEEKLY_REASON}
+
+    # Another account's cached usage is deleted even when the new account's request fails.
+    with tempfile.TemporaryDirectory() as directory, patch.dict(
+        os.environ, {"XDG_CACHE_HOME": directory, "CLAUDE_USAGE_INTERVAL": "300"}
+    ), redirect_stderr(StringIO()):
+        def as_account(name):
+            return patch(__name__ + ".claude_credentials", return_value=(f"secret-{name}", f"account-{name}"))
+
+        for failure, survives in ((RuntimeError("down"), False), (ClaudeHTTPError(429, 60), True)):
+            with as_account("a"), patch(__name__ + ".request_claude_usage", return_value=claude_payload):
+                cached_claude_usage(now=1000)
+            assert read_claude_cache()["account"] == "account-a"
+            with as_account("b"), patch(__name__ + ".request_claude_usage", side_effect=failure):
+                try:
+                    cached_claude_usage(now=1100)
+                    raise AssertionError("failed request returned usage")
+                except type(failure):
+                    pass
+            assert claude_cache_path().exists() == survives
+            if survives:  # only b's rate-limit marker remains, never a's usage
+                assert set(read_claude_cache()) == {"account", "blocked_until"}
+                assert read_claude_cache()["account"] == "account-b"
+
+    test_helper_stderr()
     print(f"{APP_NAME} self-test: ok")
+
+
+def qml_warning(texts):
+    """Run Panel.qml's helperWarning() under node; None when node is absent."""
+    node = shutil.which("node")
+    if not node:
+        return None
+    source = (Path(__file__).resolve().parent / "Panel.qml").read_text()
+    source = source.split("// log-filter:begin", 1)[1].split("// log-filter:end", 1)[0]
+    script = (
+        "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>{"
+        "const i=JSON.parse(d);const f=new Function(i.source+'\\nreturn helperWarning')();"
+        "process.stdout.write(JSON.stringify(i.texts.map(t=>f(t))))})"
+    )
+    result = subprocess.run(
+        [node, "-e", script],
+        input=json.dumps({"source": source, "texts": texts}),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    return json.loads(result.stdout)
+
+
+def test_helper_stderr():
+    from contextlib import redirect_stderr
+    from io import StringIO
+
+    # Every line log_failure can produce survives the QML filter unchanged.
+    valid = []
+    for what in ("codex refresh", "claude refresh", "claude cache write", "claude cache clear", "helper"):
+        for name in LOGGED_ERROR_TYPES + ("SomethingElse",):
+            for code in (None, 429, 999):
+                error = type(name, (Exception,), {"code": code})()
+                stderr = StringIO()
+                with redirect_stderr(stderr):
+                    log_failure(what, error, "; using cached usage" if code == 429 else "")
+                valid.append(stderr.getvalue().rstrip("\n"))
+    hostile = [
+        "Traceback (most recent call last):",
+        '  File "/home/someone/usage.py", line 1, in <module>',
+        f"{APP_NAME}: codex refresh failed: RuntimeError secret-token",
+        f"{APP_NAME}: secret token here failed: RuntimeError",
+        f"{APP_NAME}: codex refresh failed: SecretToken",
+        f"{APP_NAME}: codex refresh failed: constructor",
+        f"{APP_NAME}: codex refresh failed: RuntimeError HTTP 999",
+        f"{APP_NAME}: codex refresh failed: RuntimeError; leaked",
+        f"{valid[0]}\nsecret-token",
+    ]
+    warnings = qml_warning(valid + hostile + ["", "\n".join(valid[:2])])
+    if warnings is None:
+        print(f"{APP_NAME} self-test: QML filter check skipped (node not found)")
+    else:
+        assert warnings[: len(valid)] == [f"AI usage: {line.split(': ', 1)[1]}" for line in valid]
+        assert warnings[len(valid) : -2] == ["AI usage: helper failed"] * len(hostile)
+        assert warnings[-2] == "" and warnings[-1].count(" failed: ") == 2
+
+    # Malformed or vanishing Codex app-servers never put a traceback on stderr.
+    servers = {
+        "garbage": "printf 'not json\\n'; sleep 5",
+        "exits": "exec 0<&-; exit 0",
+        "exits-after-init": "read line; printf '{\"id\":1,\"result\":{}}\\n'; exec 0<&-; exit 0",
+        "not-object": "printf '5\\n[]\\nnull\\n'; sleep 5",
+        "bad-utf8": "printf '\\377\\376\\n'; sleep 5",
+        "error-string": "read line; printf '{\"id\":1,\"error\":\"x\"}\\n'; sleep 5",
+        "result-null": "read line; printf '{\"id\":1,\"result\":null}\\n'; sleep 5",
+    }
+    with tempfile.TemporaryDirectory() as directory:
+        claude_dir = Path(directory) / "claude"
+        claude_dir.mkdir()
+        runs = {}
+        for name, body in servers.items():
+            server = Path(directory) / name
+            server.write_text(f"#!/bin/sh\n{body}\n")
+            server.chmod(0o700)
+            env = {
+                **os.environ,
+                "CODEX_BIN": str(server),
+                "CODEX_QUICKSHELL_TIMEOUT": "2",
+                "CLAUDE_CONFIG_DIR": str(claude_dir),
+                "XDG_CACHE_HOME": directory,
+            }
+            runs[name] = subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve()), "--quickshell"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        for name, run in runs.items():
+            stdout, stderr = run.communicate(timeout=30)
+            output = json.loads(stdout)
+            assert not output["available"] and not output["claude"]["available"], name
+            lines = stderr.splitlines()
+            assert lines and all(line.startswith(f"{APP_NAME}: ") for line in lines), (name, stderr)
+            assert "Traceback" not in stderr and "/" not in stderr, (name, stderr)
+            if warnings is not None:
+                assert "helper failed" not in qml_warning([stderr])[0], (name, stderr)
 
 
 def log_failure(what, error, note=""):
     code = getattr(error, "code", None)
     status = f" HTTP {code}" if type(code) is int and code in LOGGED_HTTP_STATUSES else ""
-    print(f"{APP_NAME}: {what} failed: {type(error).__name__}{status}{note}", file=sys.stderr)
+    name = type(error).__name__
+    name = name if name in LOGGED_ERROR_TYPES else "Error"
+    try:
+        print(f"{APP_NAME}: {what} failed: {name}{status}{note}", file=sys.stderr)
+    except (OSError, ValueError):
+        pass
 
 
 def fetch_provider(provider):
@@ -789,7 +951,10 @@ def fetch_provider(provider):
             windows = fetch_windows()
         else:
             windows = windows_from_claude(cached_claude_usage())
-        return quickshell_output(windows)
+        output = quickshell_output(windows)
+        if not output["available"]:
+            output["reason"] = NO_WEEKLY_REASON
+        return output
     except Exception as error:  # one provider failing must never blank the other
         log_failure(f"{provider} refresh", error)
         output = quickshell_output([])
@@ -809,8 +974,36 @@ def fetch_usage():
         return {**codex.result(), "claude": claude.result()}
 
 
+FALLBACK_OUTPUT = {
+    "available": False,
+    "remaining": None,
+    "claude": {"available": False, "remaining": None, "reason": CLAUDE_RETRY_REASON},
+}
+
+
+def main():
+    """Print usage JSON. Any failure becomes one log_failure line and the
+    fallback JSON; no traceback or source path ever reaches stderr."""
+    threading.excepthook = lambda args: log_failure("helper", args.exc_value)
+    sys.unraisablehook = lambda unraisable: log_failure("helper", unraisable.exc_value)
+    try:
+        output = fetch_usage()
+    except BaseException as error:
+        log_failure("helper", error)
+        output = FALLBACK_OUTPUT
+    try:
+        print(json.dumps(output), flush=True)
+    except (OSError, ValueError) as error:
+        log_failure("helper", error)
+        # Keep the interpreter's exit-time flush from printing to stderr.
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except (OSError, ValueError):
+            pass
+
+
 if __name__ == "__main__":
     if "--self-test" in sys.argv:
         self_test()
     else:
-        print(json.dumps(fetch_usage()))
+        main()
