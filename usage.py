@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Codex and Cursor/Grok usage for the Omarchy Shell widget."""
+"""Codex and Claude usage for the Omarchy Shell widget."""
 
+import fcntl
 import json
 import math
 import os
@@ -9,7 +10,6 @@ import shutil
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
-import sqlite3
 import sys
 import time
 import urllib.error
@@ -18,7 +18,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 APP_NAME = "codex-quickshell-usage"
-CURSOR_USAGE_URL = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage"
+CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+CLAUDE_STALE_SECONDS = 3600
+CLAUDE_TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
+CLAUDE_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+CLAUDE_REFRESH_SKEW_SECONDS = 60
 
 
 def env_int(name, default, minimum=0, maximum=10_000):
@@ -188,40 +192,201 @@ def request_rate_limits(timeout=None):
             process.kill()
 
 
-def cursor_access_token():
-    config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
-    database = config / "Cursor/User/globalStorage/state.vscdb"
-    connection = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
+def read_claude_oauth(path):
     try:
-        row = connection.execute(
-            "SELECT value FROM ItemTable WHERE key = 'cursorAuth/accessToken'"
-        ).fetchone()
-    finally:
-        connection.close()
-    if not row or not str(row[0]).strip():
-        raise RuntimeError("Cursor is not signed in")
-    return str(row[0])
+        oauth = json.loads(path.read_text()).get("claudeAiOauth")
+    except json.JSONDecodeError as error:
+        raise RuntimeError("Claude credentials file is not valid JSON") from error
+    return oauth if isinstance(oauth, dict) else {}
 
 
-def request_cursor_usage(timeout=None):
-    timeout = timeout or env_int("GROK_USAGE_TIMEOUT", 12, 1, 60)
+def claude_token_valid(oauth, now):
+    token = oauth.get("accessToken")
+    if not isinstance(token, str) or not token.strip():
+        raise RuntimeError("Claude is not signed in")
+    expires = epoch_seconds(oauth.get("expiresAt"))
+    return expires is None or expires - CLAUDE_REFRESH_SKEW_SECONDS > now
+
+
+def refresh_claude_oauth(path, oauth):
+    """Claude Code only renews its ~8h access token while it is running, so an
+    idle machine leaves the widget with an expired one. Renew it the same way
+    the CLI does and write the rotated pair back, under a lock so concurrent
+    widget runs do not burn the single-use refresh token twice."""
+    refresh = oauth.get("refreshToken")
+    if not isinstance(refresh, str) or not refresh:
+        raise RuntimeError("Claude token expired and has no refresh token; run claude")
+    with open(path.with_name(".credentials.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current = read_claude_oauth(path)
+        if claude_token_valid(current, time.time()):
+            return current
+        request = urllib.request.Request(
+            CLAUDE_TOKEN_URL,
+            data=json.dumps(
+                {
+                    "grant_type": "refresh_token",
+                    "refresh_token": current.get("refreshToken", refresh),
+                    "client_id": CLAUDE_CLIENT_ID,
+                }
+            ).encode(),
+            headers={"Content-Type": "application/json", "User-Agent": APP_NAME},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=12) as response:
+                grant = json.loads(response.read().decode())
+        except urllib.error.HTTPError as error:
+            raise RuntimeError(
+                f"Claude token expired; refresh rejected (HTTP {error.code}); run claude to sign in"
+            ) from None
+        except urllib.error.URLError as error:
+            raise RuntimeError("Claude token expired; refresh did not respond") from error
+        access = grant.get("access_token") if isinstance(grant, dict) else None
+        expires_in = number(grant.get("expires_in")) if isinstance(grant, dict) else None
+        if not isinstance(access, str) or not access or expires_in is None:
+            raise RuntimeError("Claude token refresh response was malformed")
+        updated = {
+            **current,
+            "accessToken": access,
+            "refreshToken": grant.get("refresh_token") or current.get("refreshToken"),
+            "expiresAt": rounded((time.time() + expires_in) * 1000),
+        }
+        document = json.loads(path.read_text())
+        document["claudeAiOauth"] = updated
+        temporary = path.with_suffix(".tmp")
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as handle:
+            json.dump(document, handle)
+        os.replace(temporary, path)
+        return updated
+
+
+def claude_access_token(now=None):
+    now = time.time() if now is None else now
+    path = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude")) / ".credentials.json"
+    oauth = read_claude_oauth(path)
+    if not claude_token_valid(oauth, now):
+        oauth = refresh_claude_oauth(path, oauth)
+    return oauth["accessToken"].strip()
+
+
+class ClaudeHTTPError(RuntimeError):
+    def __init__(self, code, retry_after=None):
+        reason = {401: "token rejected", 403: "forbidden", 429: "rate limited"}.get(
+            code, "error"
+        )
+        super().__init__(f"Claude usage HTTP {code} ({reason})")
+        self.code = code
+        self.retry_after = retry_after
+
+
+def request_claude_usage(timeout=None):
+    timeout = timeout or env_int("CLAUDE_USAGE_TIMEOUT", 12, 1, 60)
     request = urllib.request.Request(
-        CURSOR_USAGE_URL,
-        data=b"{}",
+        CLAUDE_USAGE_URL,
         headers={
-            "Authorization": f"Bearer {cursor_access_token()}",
-            "Content-Type": "application/json",
-            "Connect-Protocol-Version": "1",
+            "Authorization": f"Bearer {claude_access_token()}",
+            "anthropic-beta": "oauth-2025-04-20",
+            "Accept": "application/json",
+            "User-Agent": APP_NAME,
         },
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             payload = json.loads(response.read().decode())
+    except urllib.error.HTTPError as error:
+        retry_after = number(error.headers.get("Retry-After") if error.headers else None)
+        raise ClaudeHTTPError(error.code, retry_after) from None
     except urllib.error.URLError as error:
-        raise RuntimeError("Cursor usage did not respond") from error
+        raise RuntimeError("Claude usage did not respond") from error
     if not isinstance(payload, dict):
-        raise RuntimeError("Cursor usage response was not an object")
+        raise RuntimeError("Claude usage response was not an object")
     return payload
+
+
+def claude_cache_path():
+    cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+    return cache / "lu.codex-usage" / "claude.json"
+
+
+def read_claude_cache():
+    try:
+        cache = json.loads(claude_cache_path().read_text())
+    except (OSError, ValueError):
+        return {}
+    return cache if isinstance(cache, dict) else {}
+
+
+def write_claude_cache(cache):
+    path = claude_cache_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(cache))
+    os.replace(temporary, path)
+
+
+def cached_claude_usage(now=None):
+    """The usage endpoint rate-limits hard (Retry-After of minutes), so every
+    hover cannot hit it. Serve the last good payload for CLAUDE_USAGE_INTERVAL
+    seconds, honour Retry-After on 429, and fall back to a cached payload up to
+    an hour old while the endpoint is refusing requests."""
+    now = time.time() if now is None else now
+    interval = env_int("CLAUDE_USAGE_INTERVAL", 300, 30, 3600)
+    cache = read_claude_cache()
+    payload = cache.get("payload") if isinstance(cache.get("payload"), dict) else None
+    fetched = number(cache.get("fetched_at"), 0)
+    stale_ok = payload is not None and now - fetched < CLAUDE_STALE_SECONDS
+    if payload is not None and now - fetched < interval:
+        return payload
+    if now < number(cache.get("blocked_until"), 0):
+        if stale_ok:
+            return payload
+        raise RuntimeError("Claude usage rate limited; waiting for Retry-After")
+    try:
+        fresh = request_claude_usage()
+    except ClaudeHTTPError as error:
+        if error.code == 429:
+            delay = error.retry_after if error.retry_after else interval
+            cache["blocked_until"] = now + max(30, min(3600, delay))
+            write_claude_cache(cache)
+        if stale_ok:
+            print(f"{APP_NAME}: claude refresh failed: {error}; using cached usage", file=sys.stderr)
+            return payload
+        raise
+    write_claude_cache(
+        {"fetched_at": now, "payload": {key: fresh.get(key) for key in ("seven_day",)}}
+    )
+    return fresh
+
+
+def iso_epoch(value):
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.timestamp()
+
+
+def windows_from_claude(payload):
+    windows = []
+    # Claude plan has no 5-hour limit; only the weekly window applies.
+    for key, seconds in (("seven_day", 604800),):
+        source = payload.get(key) if isinstance(payload, dict) else None
+        if not isinstance(source, dict):
+            continue
+        used = percent(source.get("utilization"))
+        if used is None:
+            continue
+        window = {"used_percent": used, "limit_window_seconds": seconds}
+        reset = iso_epoch(source.get("resets_at"))
+        if reset is not None:
+            window["reset_at"] = reset
+        windows.append(window)
+    return windows
 
 
 def epoch_seconds(value):
@@ -229,25 +394,6 @@ def epoch_seconds(value):
     if value is None:
         return None
     return value / 1000 if value > 1e12 else value
-
-
-def windows_from_cursor(payload):
-    plan = payload.get("planUsage") if isinstance(payload, dict) else None
-    if not isinstance(plan, dict):
-        return []
-    used = percent(plan.get("totalPercentUsed"))
-    start = epoch_seconds(payload.get("billingCycleStart"))
-    end = epoch_seconds(payload.get("billingCycleEnd"))
-    if used is None or start is None or end is None or end <= start:
-        return []
-    windows = [
-        {
-            "used_percent": used,
-            "limit_window_seconds": end - start,
-            "reset_at": end,
-        }
-    ]
-    return windows
 
 
 def normalize_windows(result):
@@ -295,6 +441,14 @@ def select_windows(windows):
     return (None if session is weekly else session), weekly
 
 
+def session_reset_text(reset, now):
+    reset = number(reset)
+    if reset is None:
+        return None
+    clock = datetime.fromtimestamp(reset, UTC).astimezone().strftime("%H:%M")
+    return f"{duration_text(reset - now)}  ·  {clock}"
+
+
 def derive_state(windows, now=None):
     now = time.time() if now is None else now
     session, weekly = select_windows(windows)
@@ -314,6 +468,7 @@ def derive_state(windows, now=None):
         else percent(session.get("used_percent")),
         "weekly_reset_at": number(weekly.get("reset_at")),
         "session_reset_at": None if session is None else number(session.get("reset_at")),
+        "session_reset": None if session is None else session_reset_text(session.get("reset_at"), now),
         "reset": f"{relative}  ·  {datetime.fromtimestamp(reset, UTC).astimezone().strftime('%a %H:%M')}",
     }
 
@@ -328,6 +483,7 @@ def quickshell_output(windows, now=None):
         "session_used": state["session_used"],
         "weekly_reset_at": state["weekly_reset_at"],
         "session_reset_at": state["session_reset_at"],
+        "session_reset": state["session_reset"],
         "used": state["used"],
         "status": state["status"],
         "glyph": state["glyph"],
@@ -361,6 +517,16 @@ def burn_segments(used, elapsed, periods=7):
 
 
 def self_test():
+    import tempfile
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as directory, patch.dict(
+        os.environ, {"XDG_CACHE_HOME": directory}
+    ):
+        run_self_test()
+
+
+def run_self_test():
     payload = {
         "rateLimits": {"primary": None, "secondary": None},
         "rateLimitsByLimitId": {
@@ -396,48 +562,125 @@ def self_test():
     from io import StringIO
     from unittest.mock import patch
 
-    cursor_payload = {
-        "planUsage": {"totalPercentUsed": 81, "apiPercentUsed": 20},
-        "billingCycleStart": 1700000000000,
-        "billingCycleEnd": 1702592000000,
+    claude_payload = {
+        "five_hour": {"utilization": 20.0, "resets_at": "1970-01-01T03:39:27+00:00"},
+        "seven_day": {"utilization": 15.0, "resets_at": "1970-01-06T02:38:51Z"},
+        "seven_day_opus": None,
     }
-    cursor_windows = windows_from_cursor(cursor_payload)
-    assert len(cursor_windows) == 1
-    assert quickshell_output(cursor_windows)["session_used"] is None
-    assert windows_from_cursor({}) == []
+    claude_windows = windows_from_claude(claude_payload)
+    assert [w["limit_window_seconds"] for w in claude_windows] == [604800]
+    assert claude_windows[0]["reset_at"] == 441531
+    claude_state = quickshell_output(claude_windows, now=27)
+    assert claude_state["remaining"] == 85 and claude_state["session_used"] is None
+    assert claude_state["status"] == "under pace" and claude_state["margin"] == 12
+    assert claude_state["session_reset"] is None
+    session_windows = [{"used_percent": 20, "limit_window_seconds": 18000, "reset_at": 13167}] + claude_windows
+    clock = datetime.fromtimestamp(13167, UTC).astimezone().strftime("%H:%M")
+    assert quickshell_output(session_windows, now=27)["session_reset"] == f"3h 39m  ·  {clock}"
+    assert quickshell_output(session_windows, now=13167)["session_reset"].startswith("now")
+    assert windows_from_claude({}) == [] and windows_from_claude(None) == []
+    assert windows_from_claude({"five_hour": None, "seven_day": {"utilization": None}}) == []
+    assert not quickshell_output(windows_from_claude({"error": "x"}))["available"]
+    assert iso_epoch("garbage") is None and iso_epoch(None) is None
+    import tempfile
+    with tempfile.TemporaryDirectory() as directory, patch.dict(
+        os.environ, {"CLAUDE_CONFIG_DIR": directory}
+    ):
+        credentials = Path(directory) / ".credentials.json"
+        credentials.write_text(json.dumps({"claudeAiOauth": {"accessToken": "t", "expiresAt": 2_000_000_000_000}}))
+        assert claude_access_token(now=1_999_999_000) == "t"
+        for now in (2_000_000_000, 3_000_000_000):
+            try:
+                claude_access_token(now=now)
+                raise AssertionError("expired token accepted")
+            except RuntimeError as error:
+                assert "expired" in str(error) and "t" not in str(error).split()
+        credentials.write_text("{}")
+        try:
+            claude_access_token()
+            raise AssertionError("missing token accepted")
+        except RuntimeError:
+            pass
+    for code in (401, 429):
+        error = urllib.error.HTTPError(CLAUDE_USAGE_URL, code, "x", {}, None)
+        with patch(__name__ + ".claude_access_token", return_value="secret-token"), patch(
+            "urllib.request.urlopen", side_effect=error
+        ):
+            try:
+                request_claude_usage()
+                raise AssertionError("http error swallowed")
+            except RuntimeError as failure:
+                assert str(code) in str(failure) and "secret-token" not in str(failure)
+        stderr = StringIO()
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            os.environ, {"XDG_CACHE_HOME": directory}
+        ), redirect_stderr(stderr), patch(
+            __name__ + ".claude_access_token", return_value="secret-token"
+        ), patch("urllib.request.urlopen", side_effect=error):
+            assert fetch_provider("claude") == {"available": False, "remaining": None}
+            assert "secret-token" not in claude_cache_path().read_text() if claude_cache_path().exists() else True
+        assert "secret-token" not in stderr.getvalue()
+    with tempfile.TemporaryDirectory() as directory, patch.dict(
+        os.environ, {"XDG_CACHE_HOME": directory, "CLAUDE_USAGE_INTERVAL": "300"}
+    ), redirect_stderr(StringIO()):
+        calls = []
+        def fake_request(timeout=None):
+            calls.append(1)
+            return claude_payload
+        with patch(__name__ + ".request_claude_usage", side_effect=fake_request):
+            assert cached_claude_usage(now=1000) == claude_payload
+            cached_claude_usage(now=1200)
+            assert len(calls) == 1
+        limited = ClaudeHTTPError(429, 500)
+        with patch(__name__ + ".request_claude_usage", side_effect=limited):
+            assert cached_claude_usage(now=1400)["seven_day"]["utilization"] == 15.0
+            assert read_claude_cache()["blocked_until"] == 1900
+        with patch(__name__ + ".request_claude_usage", side_effect=AssertionError("called while blocked")):
+            assert cached_claude_usage(now=1800)["seven_day"]["utilization"] == 15.0
+        with patch(__name__ + ".request_claude_usage", side_effect=limited):
+            try:
+                cached_claude_usage(now=1000 + CLAUDE_STALE_SECONDS + 1000)
+                raise AssertionError("stale cache served")
+            except ClaudeHTTPError:
+                pass
     with patch(__name__ + ".request_rate_limits", return_value=payload), patch(
-        __name__ + ".request_cursor_usage", return_value=cursor_payload
+        __name__ + ".cached_claude_usage", return_value=claude_payload
     ):
         output = fetch_usage()
-        assert output["remaining"] == 85 and output["grok"]["remaining"] == 19
+        assert output["remaining"] == 85 and "grok" not in output
+        assert output["claude"]["remaining"] == 85 and output["claude"]["session_used"] is None
     with redirect_stderr(StringIO()), patch(
         __name__ + ".request_rate_limits", side_effect=TimeoutError("unavailable")
-    ), patch(__name__ + ".request_cursor_usage", return_value=cursor_payload):
+    ), patch(__name__ + ".cached_claude_usage", return_value=claude_payload):
         output = fetch_usage()
-        assert not output["available"] and output["grok"]["remaining"] == 19
+        assert not output["available"]
+        assert output["claude"]["available"]
     with redirect_stderr(StringIO()), patch(
         __name__ + ".request_rate_limits", return_value=payload
-    ), patch(__name__ + ".request_cursor_usage", side_effect=sqlite3.OperationalError("unavailable")):
+    ), patch(__name__ + ".cached_claude_usage", side_effect=ClaudeHTTPError(429)):
         output = fetch_usage()
-        assert output["remaining"] == 85 and not output["grok"]["available"]
+        assert output["remaining"] == 85
+        assert not output["claude"]["available"]
     print(f"{APP_NAME} self-test: ok")
 
 
 def fetch_provider(provider):
     try:
-        windows = (fetch_windows() if provider == "codex"
-                   else windows_from_cursor(request_cursor_usage()))
+        if provider == "codex":
+            windows = fetch_windows()
+        else:
+            windows = windows_from_claude(cached_claude_usage())
         return quickshell_output(windows)
-    except (OSError, RuntimeError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
-        print(f"{APP_NAME}: {provider} refresh failed ({type(error).__name__})", file=sys.stderr)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
+        print(f"{APP_NAME}: {provider} refresh failed: {error}", file=sys.stderr)
         return quickshell_output([])
 
 
 def fetch_usage():
     with ThreadPoolExecutor(max_workers=2) as executor:
         codex = executor.submit(fetch_provider, "codex")
-        grok = executor.submit(fetch_provider, "grok")
-        return {**codex.result(), "grok": grok.result()}
+        claude = executor.submit(fetch_provider, "claude")
+        return {**codex.result(), "claude": claude.result()}
 
 
 if __name__ == "__main__":
