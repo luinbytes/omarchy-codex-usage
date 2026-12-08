@@ -6,6 +6,7 @@
 Follow [.github/WORKFLOW.md](.github/WORKFLOW.md), Lu's one workflow for every repo. This repo's values:
 
 - Release and integration branch: `main`. Open PRs against `main`.
-- Required CI checks: none. The local gate described in this repo is the bar.
+- Required CI checks: none.
+- Local gate: `python3 usage.py --self-test` and smoke-test the panel on Omarchy for QML changes. This is the bar until CI exists.
 - Changelog: `CHANGELOG.md`.
 <!-- workflow:end -->
