@@ -60,7 +60,7 @@ The widget requires the current Omarchy Shell APIs (`qs.Ui` and `qs.Commons`). O
 - Left-click to open Codex in the browser.
 - Usage refreshes every three minutes; Claude requests are cached for five minutes by default.
 
-`--` beside an app icon means its usage is unavailable. The other provider continues to work. When Claude is unavailable, the card says why: an expired or missing login asks you to open Claude Code; rate limits and network errors ask you to retry. The card shows weekly limits only, so an account that reports no weekly window, such as a Codex account with only a five-hour limit, shows as unavailable with that reason.
+`--` beside an app icon means its usage is unavailable. The other provider continues to work. When Claude is unavailable, the card says why: a missing login, or an expired one that could not be renewed, asks you to open Claude Code; rate limits and network errors ask you to retry once the last reading is an hour old. The card shows weekly limits only, so an account that reports no weekly window, such as a Codex account with only a five-hour limit, shows as unavailable with that reason.
 
 ## Configuration
 
@@ -70,6 +70,7 @@ The helper inherits these environment variables from the shell:
 | --- | --- | --- |
 | `CODEX_BIN` | auto | Codex CLI executable; checks PATH, then the Linux desktop app bundle |
 | `CODEX_QUICKSHELL_TIMEOUT` | `12` | Codex request timeout in seconds |
+| `CLAUDE_BIN` | auto | Claude Code executable used to renew an expired login; checks PATH, then `~/.local/bin/claude` |
 | `CLAUDE_CONFIG_DIR` | `~/.claude` | Directory containing Claude Code's `.credentials.json` |
 | `CLAUDE_USAGE_TIMEOUT` | `12` | Claude request timeout in seconds |
 | `CLAUDE_USAGE_INTERVAL` | `300` | Claude usage cache interval in seconds |
@@ -87,7 +88,7 @@ The helper prints one JSON object with Codex fields at the top level and Claude 
 
 ## Privacy
 
-Codex usage comes from the local app server through `account/rateLimits/read`. Claude usage reads the OAuth access token from `$CLAUDE_CONFIG_DIR/.credentials.json`, or `~/.claude/.credentials.json` by default. The helper only reads this file. It never writes to the Claude config directory and never renews tokens; Claude Code renews its own login while it runs. When the token has expired, Claude shows as unavailable until you open Claude Code.
+Codex usage comes from the local app server through `account/rateLimits/read`. Claude usage reads the OAuth access token from `$CLAUDE_CONFIG_DIR/.credentials.json`, or `~/.claude/.credentials.json` by default. The helper only reads this file. It never writes to the Claude config directory and never handles the refresh token. When the access token has expired, which happens about every eight hours, the helper runs `claude -p /usage` so that Claude Code renews its own login. That command makes no model request, so it uses none of your quota. It runs without your hooks, MCP servers or session history, and at most once every 15 minutes while renewal keeps failing.
 
 The token is sent only to `api.anthropic.com`, and redirects are refused so it is never forwarded elsewhere. The Claude usage cache in `$XDG_CACHE_HOME/lu.codex-usage/` is readable only by you, stores a hash that ties it to the signed-in account (never the token), and is deleted when the account changes (even if the new account's request then fails), the token is rejected, or credentials are missing. Error logs contain only the provider, the error type, and the HTTP status; the widget rebuilds each log line from a fixed list of those values. Credentials are never included in the output.
 

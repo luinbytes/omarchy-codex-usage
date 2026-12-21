@@ -24,8 +24,8 @@ BarWidget {
   // Rebuild helper stderr from allowlisted constants only; nothing from the
   // original line is forwarded. The lists mirror usage.py.
   function helperWarning(text) {
-    var actions = ["codex refresh", "claude refresh", "claude cache write", "claude cache clear", "helper"]
-    var types = ["AttributeError", "BrokenPipeError", "ClaudeAuthError", "ClaudeHTTPError",
+    var actions = ["codex refresh", "claude refresh", "claude cache write", "claude cache clear", "claude renewal", "helper"]
+    var types = ["AttributeError", "BrokenPipeError", "ClaudeAuthError", "ClaudeExpiredError", "ClaudeHTTPError",
       "ConnectionError", "EOFError", "Error", "FileNotFoundError", "JSONDecodeError",
       "KeyError", "OSError", "PermissionError", "RuntimeError", "TimeoutError",
       "TypeError", "UnicodeDecodeError", "ValueError"]

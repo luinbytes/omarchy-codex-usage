@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Codex and Claude usage for the Omarchy Shell widget."""
 
+import fcntl
 import hashlib
 import json
 import math
@@ -21,6 +22,7 @@ from pathlib import Path
 APP_NAME = "codex-quickshell-usage"
 CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 CLAUDE_STALE_SECONDS = 3600
+CLAUDE_RENEW_SECONDS = 900
 CLAUDE_LOGIN_REASON = "Claude login expired; open Claude Code to refresh"
 CLAUDE_SIGNIN_REASON = "Claude is not signed in; open Claude Code to sign in"
 CLAUDE_RETRY_REASON = "Claude usage unavailable; right-click to retry"
@@ -29,7 +31,7 @@ NO_WEEKLY_REASON = "No weekly limit reported for this account"
 LOGGED_HTTP_STATUSES = (301, 302, 303, 307, 308, 400, 401, 403, 404, 408, 429, 500, 502, 503, 504)
 # Exception names outside this set are logged as "Error". Panel.qml keeps the same lists.
 LOGGED_ERROR_TYPES = (
-    "AttributeError", "BrokenPipeError", "ClaudeAuthError", "ClaudeHTTPError",
+    "AttributeError", "BrokenPipeError", "ClaudeAuthError", "ClaudeExpiredError", "ClaudeHTTPError",
     "ConnectionError", "EOFError", "Error", "FileNotFoundError", "JSONDecodeError",
     "KeyError", "OSError", "PermissionError", "RuntimeError", "TimeoutError",
     "TypeError", "UnicodeDecodeError", "ValueError",
@@ -220,6 +222,10 @@ class ClaudeAuthError(RuntimeError):
     user-facing reason; it never contains credential data."""
 
 
+class ClaudeExpiredError(ClaudeAuthError):
+    """The saved login has expired. Claude Code may be able to renew it."""
+
+
 def claude_credentials(now=None):
     """Read Claude Code's OAuth token without ever writing the credentials
     file; Claude Code owns token renewal. Returns the token and a hash that
@@ -236,10 +242,47 @@ def claude_credentials(now=None):
         raise ClaudeAuthError(CLAUDE_SIGNIN_REASON)
     expires = epoch_seconds(oauth.get("expiresAt"))
     if expires is not None and expires <= now:
-        raise ClaudeAuthError(CLAUDE_LOGIN_REASON)
+        raise ClaudeExpiredError(CLAUDE_LOGIN_REASON)
     account = oauth.get("accountUuid")
     identity = f"{account}:{oauth.get('organizationUuid')}" if isinstance(account, str) and account else token
     return token.strip(), hashlib.sha256(f"{APP_NAME}:{identity}".encode()).hexdigest()
+
+
+def run_claude_renewal():
+    """Have Claude Code renew its own saved login. `/usage` is answered without
+    a model request, so this spends no quota; `claude auth status` does not
+    renew. The flags keep the user's hooks, MCP servers and history out of it."""
+    claude = os.environ.get("CLAUDE_BIN") or shutil.which("claude") or str(Path.home() / ".local/bin/claude")
+    try:
+        subprocess.run(
+            [claude, "-p", "/usage", "--no-session-persistence", "--strict-mcp-config", "--setting-sources", ""],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        log_failure("claude renewal", error)
+
+
+def renewed_claude_credentials():
+    """claude_credentials() after a renewal. The lock makes a second bar wait
+    for the first one's renewal; its mtime spaces out attempts that fail."""
+    path = claude_cache_path().with_name("renew.lock")
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with open(path, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            return claude_credentials()
+        except ClaudeExpiredError:
+            stat = os.fstat(lock.fileno())
+            if stat.st_size and time.time() - stat.st_mtime < CLAUDE_RENEW_SECONDS:
+                raise
+        lock.truncate(0)
+        lock.write("attempted\n")
+        lock.flush()
+        run_claude_renewal()
+        return claude_credentials()
 
 
 class ClaudeHTTPError(RuntimeError):
@@ -326,12 +369,16 @@ def cached_claude_usage(now=None):
     """The usage endpoint rate-limits hard (Retry-After of minutes), so every
     hover cannot hit it. Serve the last good payload for CLAUDE_USAGE_INTERVAL
     seconds, honour Retry-After on 429, and fall back to a cached payload up to
-    an hour old while the endpoint is refusing requests. The cache belongs to
-    one account and is dropped when credentials are missing or rejected."""
+    an hour old while the endpoint is refusing requests or unreachable. The
+    cache belongs to one account and is dropped when credentials are missing,
+    rejected, or expired and not renewable."""
     now = time.time() if now is None else now
     interval = env_int("CLAUDE_USAGE_INTERVAL", 300, 30, 3600)
     try:
-        token, account = claude_credentials(now)
+        try:
+            token, account = claude_credentials(now)
+        except ClaudeExpiredError:
+            token, account = renewed_claude_credentials()
     except ClaudeAuthError:
         clear_claude_cache()
         raise
@@ -351,11 +398,12 @@ def cached_claude_usage(now=None):
         raise RuntimeError("Claude usage rate limited; waiting for Retry-After")
     try:
         fresh = request_claude_usage(token)
-    except ClaudeHTTPError as error:
-        if error.code in (401, 403):
+    except Exception as error:
+        code = getattr(error, "code", None)
+        if code in (401, 403):
             clear_claude_cache()
             raise
-        if error.code == 429:
+        if code == 429:
             delay = error.retry_after if error.retry_after else interval
             cache["blocked_until"] = now + max(30, min(3600, delay))
             write_claude_cache(cache)
@@ -535,7 +583,11 @@ def self_test():
 
     with tempfile.TemporaryDirectory() as directory, patch.dict(
         os.environ,
-        {"XDG_CACHE_HOME": directory, "CLAUDE_CONFIG_DIR": str(Path(directory) / "claude")},
+        {
+            "XDG_CACHE_HOME": directory,
+            "CLAUDE_CONFIG_DIR": str(Path(directory) / "claude"),
+            "CLAUDE_BIN": str(Path(directory) / "no-claude"),  # never run the real one
+        },
     ):
         os.mkdir(os.environ["CLAUDE_CONFIG_DIR"])
         run_self_test()
@@ -831,8 +883,76 @@ def run_self_test():
                 assert set(read_claude_cache()) == {"account", "blocked_until"}
                 assert read_claude_cache()["account"] == "account-b"
 
+    test_claude_renewal(claude_payload)
+    test_claude_outage(claude_payload)
     test_helper_stderr()
     print(f"{APP_NAME} self-test: ok")
+
+
+def test_claude_renewal(payload):
+    """An expired login is renewed by running Claude Code, not reported as an outage."""
+    from contextlib import redirect_stderr
+    from io import StringIO
+    from unittest.mock import patch
+
+    def login(token, expires):
+        return json.dumps({"claudeAiOauth": {"accessToken": token, "accountUuid": "u", "expiresAt": expires}})
+
+    with tempfile.TemporaryDirectory() as directory, patch.dict(
+        os.environ,
+        {"XDG_CACHE_HOME": directory, "CLAUDE_CONFIG_DIR": directory, "CLAUDE_BIN": f"{directory}/claude"},
+    ), redirect_stderr(StringIO()):
+        credentials = Path(directory) / ".credentials.json"
+        runs = Path(directory) / "runs"
+
+        def fake_claude(body):
+            Path(os.environ["CLAUDE_BIN"]).write_text(f"#!/bin/sh\necho \"$@\" >> {runs}\n{body}\n")
+            Path(os.environ["CLAUDE_BIN"]).chmod(0o700)
+
+        def expire():
+            credentials.write_text(login("old", 1000))
+            runs.unlink(missing_ok=True)
+
+        # Two bars poll at once: both get usage and Claude Code runs once.
+        fake_claude(f"sleep 0.3; cat > {credentials} <<'END'\n{login('new', 4_000_000_000_000)}\nEND")
+        expire()
+        with patch(__name__ + ".request_claude_usage", return_value=payload) as request:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                outputs = list(executor.map(fetch_provider, ["claude", "claude"]))
+            assert all(output["available"] for output in outputs), outputs
+            assert {call.args[0] for call in request.call_args_list} == {"new"}
+        assert len(runs.read_text().splitlines()) == 1 and "/usage" in runs.read_text()
+
+        # A renewal that does not work is reported, and not retried on every poll.
+        fake_claude("exit 1")
+        (claude_cache_path().parent / "renew.lock").unlink()
+        expire()
+        for _ in range(3):
+            assert fetch_provider("claude")["reason"] == CLAUDE_LOGIN_REASON
+        assert len(runs.read_text().splitlines()) == 1
+
+
+def test_claude_outage(payload):
+    """A network failure keeps showing the last reading while it is recent."""
+    from contextlib import redirect_stderr
+    from io import StringIO
+    from unittest.mock import patch
+
+    for failure in (RuntimeError("down"), TimeoutError(), json.JSONDecodeError("bad", "", 0)):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            os.environ, {"XDG_CACHE_HOME": directory}
+        ), redirect_stderr(StringIO()), patch(
+            __name__ + ".claude_credentials", return_value=("secret-token", "account")
+        ):
+            with patch(__name__ + ".request_claude_usage", return_value=payload):
+                cached_claude_usage(now=1000)
+            with patch(__name__ + ".request_claude_usage", side_effect=failure):
+                assert cached_claude_usage(now=1400)["seven_day"] == payload["seven_day"]
+                try:
+                    cached_claude_usage(now=1000 + CLAUDE_STALE_SECONDS)
+                    raise AssertionError("hour-old usage served")
+                except type(failure):
+                    pass
 
 
 def qml_warning(texts):
@@ -864,7 +984,7 @@ def test_helper_stderr():
 
     # Every line log_failure can produce survives the QML filter unchanged.
     valid = []
-    for what in ("codex refresh", "claude refresh", "claude cache write", "claude cache clear", "helper"):
+    for what in ("codex refresh", "claude refresh", "claude cache write", "claude cache clear", "claude renewal", "helper"):
         for name in LOGGED_ERROR_TYPES + ("SomethingElse",):
             for code in (None, 429, 999):
                 error = type(name, (Exception,), {"code": code})()
