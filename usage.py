@@ -535,7 +535,11 @@ def self_test():
 
     with tempfile.TemporaryDirectory() as directory, patch.dict(
         os.environ,
-        {"XDG_CACHE_HOME": directory, "CLAUDE_CONFIG_DIR": str(Path(directory) / "claude")},
+        {
+            "XDG_CACHE_HOME": directory,
+            "CLAUDE_CONFIG_DIR": str(Path(directory) / "claude"),
+            "CLAUDE_BIN": str(Path(directory) / "no-claude"),  # never run the real one
+        },
     ):
         os.mkdir(os.environ["CLAUDE_CONFIG_DIR"])
         run_self_test()
@@ -831,8 +835,76 @@ def run_self_test():
                 assert set(read_claude_cache()) == {"account", "blocked_until"}
                 assert read_claude_cache()["account"] == "account-b"
 
+    test_claude_renewal(claude_payload)
+    test_claude_outage(claude_payload)
     test_helper_stderr()
     print(f"{APP_NAME} self-test: ok")
+
+
+def test_claude_renewal(payload):
+    """An expired login is renewed by running Claude Code, not reported as an outage."""
+    from contextlib import redirect_stderr
+    from io import StringIO
+    from unittest.mock import patch
+
+    def login(token, expires):
+        return json.dumps({"claudeAiOauth": {"accessToken": token, "accountUuid": "u", "expiresAt": expires}})
+
+    with tempfile.TemporaryDirectory() as directory, patch.dict(
+        os.environ,
+        {"XDG_CACHE_HOME": directory, "CLAUDE_CONFIG_DIR": directory, "CLAUDE_BIN": f"{directory}/claude"},
+    ), redirect_stderr(StringIO()):
+        credentials = Path(directory) / ".credentials.json"
+        runs = Path(directory) / "runs"
+
+        def fake_claude(body):
+            Path(os.environ["CLAUDE_BIN"]).write_text(f"#!/bin/sh\necho \"$@\" >> {runs}\n{body}\n")
+            Path(os.environ["CLAUDE_BIN"]).chmod(0o700)
+
+        def expire():
+            credentials.write_text(login("old", 1000))
+            runs.unlink(missing_ok=True)
+
+        # Two bars poll at once: both get usage and Claude Code runs once.
+        fake_claude(f"sleep 0.3; cat > {credentials} <<'END'\n{login('new', 4_000_000_000_000)}\nEND")
+        expire()
+        with patch(__name__ + ".request_claude_usage", return_value=payload) as request:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                outputs = list(executor.map(fetch_provider, ["claude", "claude"]))
+            assert all(output["available"] for output in outputs), outputs
+            assert {call.args[0] for call in request.call_args_list} == {"new"}
+        assert len(runs.read_text().splitlines()) == 1 and "/usage" in runs.read_text()
+
+        # A renewal that does not work is reported, and not retried on every poll.
+        fake_claude("exit 1")
+        (claude_cache_path().parent / "renew.lock").unlink()
+        expire()
+        for _ in range(3):
+            assert fetch_provider("claude")["reason"] == CLAUDE_LOGIN_REASON
+        assert len(runs.read_text().splitlines()) == 1
+
+
+def test_claude_outage(payload):
+    """A network failure keeps showing the last reading while it is recent."""
+    from contextlib import redirect_stderr
+    from io import StringIO
+    from unittest.mock import patch
+
+    for failure in (RuntimeError("down"), TimeoutError(), json.JSONDecodeError("bad", "", 0)):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            os.environ, {"XDG_CACHE_HOME": directory}
+        ), redirect_stderr(StringIO()), patch(
+            __name__ + ".claude_credentials", return_value=("secret-token", "account")
+        ):
+            with patch(__name__ + ".request_claude_usage", return_value=payload):
+                cached_claude_usage(now=1000)
+            with patch(__name__ + ".request_claude_usage", side_effect=failure):
+                assert cached_claude_usage(now=1400)["seven_day"] == payload["seven_day"]
+                try:
+                    cached_claude_usage(now=1000 + CLAUDE_STALE_SECONDS)
+                    raise AssertionError("hour-old usage served")
+                except type(failure):
+                    pass
 
 
 def qml_warning(texts):
