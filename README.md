@@ -99,3 +99,7 @@ The pace calculation and seven-slot burn chart are adapted from [CodexBar](https
 The Codex and Claude app icons are from [Lobe Icons](https://github.com/lobehub/lobe-icons), under the [MIT License](assets/LICENSE.lobe-icons).
 
 MIT. See [LICENSE](LICENSE).
+
+<p align="center">
+  <a href="https://luinbytes.dev"><img src=".github/luinbytes-88x31.gif" width="88" height="31" alt="luinbytes.dev"></a>
+</p>
